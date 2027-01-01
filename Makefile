@@ -1,110 +1,113 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -O2 -g -Iinclude -fPIC
-LDFLAGS = -lsodium -lpthread
+# Run 'make help' for the list of targets.
 
-# ---- Packaging / install config ----
+VERSION := $(shell sed -n 's/^\#define SSHM_VERSION "\(.*\)"/\1/p' include/sshm.h)
+SOVERSION := $(firstword $(subst ., ,$(VERSION)))
+
+CC ?= cc
+CFLAGS ?= -O2 -g
+WARNINGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wstrict-prototypes -Wvla
+HARDENING := -fstack-protector-strong
+override CFLAGS += -std=c11 -fPIC -fvisibility=hidden $(WARNINGS) $(HARDENING)
+override CPPFLAGS += -Iinclude
+
 PREFIX ?= /usr/local
-DESTDIR ?=
-INCLUDEDIR ?= $(PREFIX)/include
-LIBDIR ?= $(PREFIX)/lib
 BINDIR ?= $(PREFIX)/bin
-PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include
+MANDIR ?= $(PREFIX)/share/man
+DESTDIR ?=
 
-VERSION ?= $(shell cat VERSION 2>/dev/null || echo 1.0.0)
+BUILD ?= build
+LIB_OBJS := $(patsubst src/%.c,$(BUILD)/src/%.o,$(wildcard src/*.c))
+CLI_OBJS := $(patsubst cli/%.c,$(BUILD)/cli/%.o,$(wildcard cli/*.c))
+TESTS := $(patsubst tests/%.c,$(BUILD)/tests/%,$(wildcard tests/test_*.c))
+EXAMPLES := $(patsubst examples/%.c,$(BUILD)/examples/%,$(wildcard examples/*.c))
 
-SRC_DIR = src
-INC_DIR = include
-CLI_DIR = cli
-OBJ_DIR = build/obj
-LIB_DIR = build/lib
-BIN_DIR = build/bin
-DIST_DIR = build/dist
-TEST_SCRIPT = tests/run_tests.sh
+STATIC := $(BUILD)/libsshm.a
+SHARED := $(BUILD)/libsshm.so.$(VERSION)
+CLI := $(BUILD)/sshm
 
-LIB_OBJS = $(OBJ_DIR)/sshm_core.o $(OBJ_DIR)/sshm_crypto.o $(OBJ_DIR)/sshm_sync.o $(OBJ_DIR)/sshm_utils.o
-DAEMON_OBJS = $(OBJ_DIR)/sshm_daemon.o $(OBJ_DIR)/sshm_daemon_main.o $(OBJ_DIR)/sshm_utils.o
-CLI_OBJS = $(OBJ_DIR)/sshmctl.o $(OBJ_DIR)/sshm_utils.o
+.PHONY: all
+all: $(STATIC) $(SHARED) $(CLI) $(EXAMPLES)  ## Build everything
 
-STATIC_LIB = $(LIB_DIR)/libsshm.a
-SHARED_LIB = $(LIB_DIR)/libsshm.so
-DAEMON_BIN = $(BIN_DIR)/sshmd
-CLI_BIN    = $(BIN_DIR)/sshmctl
+$(BUILD)/%.o: %.c
+	@mkdir -p $(@D)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -MP -c -o $@ $<
 
-PKGCONFIG_IN = pkgconfig/sshm.pc.in
-PKGCONFIG_OUT = $(LIB_DIR)/pkgconfig/sshm.pc
+$(STATIC): $(LIB_OBJS)
+	rm -f $@
+	$(AR) rcs $@ $^
 
-all: dirs $(STATIC_LIB) $(SHARED_LIB) $(DAEMON_BIN) $(CLI_BIN) $(PKGCONFIG_OUT)
+$(SHARED): $(LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared -Wl,-soname,libsshm.so.$(SOVERSION) -o $@ $^
 
-dirs:
-	@mkdir -p $(OBJ_DIR) $(LIB_DIR) $(BIN_DIR) $(LIB_DIR)/pkgconfig $(DIST_DIR)
+# The command is linked statically, so that it works from any prefix.
+$(CLI): $(CLI_OBJS) $(STATIC)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^
 
-$(OBJ_DIR)/%.o: $(SRC_DIR)/%.c $(INC_DIR)/*.h
-	$(CC) $(CFLAGS) -c -o $@ $<
+$(TESTS) $(EXAMPLES): $(BUILD)/%: $(BUILD)/%.o $(STATIC)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ -pthread
 
-$(OBJ_DIR)/sshmctl.o: $(CLI_DIR)/sshmctl.c $(INC_DIR)/*.h
-	$(CC) $(CFLAGS) -c -o $@ $<
+.PHONY: check
+check: $(TESTS) $(CLI) $(EXAMPLES)  ## Run the tests
+	@for test in $(TESTS); do echo "== $$test"; $$test || exit 1; done
+	@echo "== tests/cli.sh"; BUILD=$(BUILD) sh tests/cli.sh
 
-$(STATIC_LIB): $(LIB_OBJS)
-	ar rcs $@ $^
+.PHONY: test
+test: check
 
-$(SHARED_LIB): $(LIB_OBJS)
-	$(CC) -shared -Wl,-soname,libsshm.so -o $@ $^ $(LDFLAGS)
+SANITIZE := -fsanitize=address,undefined -fno-sanitize-recover=all
 
-$(DAEMON_BIN): $(DAEMON_OBJS) $(SHARED_LIB)
-	$(CC) -o $@ $(DAEMON_OBJS) $(SHARED_LIB) $(LDFLAGS)
+.PHONY: check-sanitize
+check-sanitize:  ## Run the tests with memory and undefined behaviour checks
+	$(MAKE) BUILD=$(BUILD)/sanitize CFLAGS="-O1 -g $(SANITIZE)" check
 
-$(CLI_BIN): $(CLI_OBJS) $(SHARED_LIB)
-	$(CC) -o $@ $(CLI_OBJS) $(SHARED_LIB) $(LDFLAGS)
+.PHONY: check-valgrind
+check-valgrind: $(TESTS)  ## Run the library tests under Valgrind (slow)
+	@for test in $(TESTS); do echo "== $$test"; TEST_TIMEOUT=900 valgrind -q --leak-check=full \
+		--errors-for-leak-kinds=definite,indirect,possible \
+		--error-exitcode=99 $$test || exit 1; done
 
-clean:
-	rm -rf $(OBJ_DIR) $(LIB_DIR) $(BIN_DIR)
+FUZZ_SECONDS ?= 60
 
-distclean: clean
-	rm -rf $(DIST_DIR)
+.PHONY: fuzz
+fuzz:  ## Attack the library with random input (needs clang; FUZZ_SECONDS=60)
+	@mkdir -p $(BUILD)/corpus
+	clang $(CPPFLAGS) -std=c11 -O1 -g -fsanitize=fuzzer,address,undefined \
+		-fno-sanitize-recover=all -o $(BUILD)/fuzz_peer tests/fuzz_peer.c src/*.c
+	$(BUILD)/fuzz_peer -max_total_time=$(FUZZ_SECONDS) -timeout=10 -print_final_stats=1 \
+		$(BUILD)/corpus
 
-$(PKGCONFIG_OUT): $(PKGCONFIG_IN) | dirs
-	@sed \
-		-e 's|@PREFIX@|$(PREFIX)|g' \
-		-e 's|@LIBDIR@|$(LIBDIR)|g' \
-		-e 's|@INCLUDEDIR@|$(INCLUDEDIR)|g' \
-		-e 's|@VERSION@|$(VERSION)|g' \
-		$< > $@
+.PHONY: install
+install: $(STATIC) $(SHARED) $(CLI)  ## Install to PREFIX (default /usr/local)
+	install -d $(DESTDIR)$(BINDIR) $(DESTDIR)$(LIBDIR)/pkgconfig \
+		$(DESTDIR)$(INCLUDEDIR) $(DESTDIR)$(MANDIR)/man1
+	install -m 755 $(CLI) $(DESTDIR)$(BINDIR)/sshm
+	install -m 644 $(STATIC) $(DESTDIR)$(LIBDIR)/libsshm.a
+	install -m 755 $(SHARED) $(DESTDIR)$(LIBDIR)/libsshm.so.$(VERSION)
+	ln -sf libsshm.so.$(VERSION) $(DESTDIR)$(LIBDIR)/libsshm.so.$(SOVERSION)
+	ln -sf libsshm.so.$(SOVERSION) $(DESTDIR)$(LIBDIR)/libsshm.so
+	install -m 644 include/sshm.h $(DESTDIR)$(INCLUDEDIR)/sshm.h
+	install -m 644 man/sshm.1 $(DESTDIR)$(MANDIR)/man1/sshm.1
+	sed -e 's|@PREFIX@|$(PREFIX)|' -e 's|@LIBDIR@|$(LIBDIR)|' \
+		-e 's|@INCLUDEDIR@|$(INCLUDEDIR)|' -e 's|@VERSION@|$(VERSION)|' \
+		src/sshm.pc.in > $(DESTDIR)$(LIBDIR)/pkgconfig/sshm.pc
+	chmod 644 $(DESTDIR)$(LIBDIR)/pkgconfig/sshm.pc
 
-install: all
-	install -d $(DESTDIR)$(INCLUDEDIR)
-	install -d $(DESTDIR)$(LIBDIR)
-	install -d $(DESTDIR)$(BINDIR)
-	install -d $(DESTDIR)$(PKGCONFIGDIR)
-	install -m 0644 $(INC_DIR)/*.h $(DESTDIR)$(INCLUDEDIR)/
-	install -m 0644 $(STATIC_LIB) $(DESTDIR)$(LIBDIR)/
-	install -m 0755 $(SHARED_LIB) $(DESTDIR)$(LIBDIR)/
-	install -m 0755 $(DAEMON_BIN) $(DESTDIR)$(BINDIR)/
-	install -m 0755 $(CLI_BIN) $(DESTDIR)$(BINDIR)/
-	install -m 0644 $(PKGCONFIG_OUT) $(DESTDIR)$(PKGCONFIGDIR)/sshm.pc
-	@echo "Installed to $(DESTDIR)$(PREFIX)"
+.PHONY: uninstall
+uninstall:  ## Remove what 'make install' installed
+	rm -f $(DESTDIR)$(BINDIR)/sshm $(DESTDIR)$(INCLUDEDIR)/sshm.h \
+		$(DESTDIR)$(MANDIR)/man1/sshm.1 $(DESTDIR)$(LIBDIR)/pkgconfig/sshm.pc \
+		$(DESTDIR)$(LIBDIR)/libsshm.a $(DESTDIR)$(LIBDIR)/libsshm.so \
+		$(DESTDIR)$(LIBDIR)/libsshm.so.$(SOVERSION) \
+		$(DESTDIR)$(LIBDIR)/libsshm.so.$(VERSION)
 
-uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/sshmd $(DESTDIR)$(BINDIR)/sshmctl
-	rm -f $(DESTDIR)$(LIBDIR)/libsshm.a
-	rm -f $(DESTDIR)$(LIBDIR)/libsshm.so
-	rm -f $(DESTDIR)$(LIBDIR)/libsshm.so.*
-	rm -f $(DESTDIR)$(PKGCONFIGDIR)/sshm.pc
-	@echo "Uninstalled from $(DESTDIR)$(PREFIX)"
+.PHONY: clean
+clean:  ## Delete the build directory
+	rm -rf $(BUILD)
 
-dist: all
-	@name=sshm-$(VERSION); \
-	tar -czf $(DIST_DIR)/$$name.tar.gz \
-		--exclude-vcs --exclude='build/*' \
-		LICENSE README.md Makefile VERSION \
-		include src cli tests examples docs scripts systemd tools pkgconfig .github 2>/dev/null || \
-		(tar -czf $(DIST_DIR)/$$name.tar.gz \
-			--exclude-vcs --exclude='build/*' \
-			LICENSE README.md Makefile VERSION \
-			include src cli tests examples docs scripts systemd tools pkgconfig)
-	@echo "Wrote $(DIST_DIR)/sshm-$(VERSION).tar.gz"
+.PHONY: help
+help:  ## Show this list
+	@sed -n 's/^\([a-z-]*\):.*## \(.*\)/  \1\t\2/p' $(MAKEFILE_LIST) | expand -t 20
 
-test: all
-	@bash $(TEST_SCRIPT)
-
-.PHONY: all dirs clean distclean install uninstall dist test
-
+-include $(LIB_OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(TESTS:=.d) $(EXAMPLES:=.d)

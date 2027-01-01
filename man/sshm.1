@@ -1,0 +1,100 @@
+.Dd January 1, 2027
+.Dt SSHM 1
+.Os
+.Sh NAME
+.Nm sshm
+.Nd send data between processes over protected shared memory
+.Sh SYNOPSIS
+.Nm
+.Cm recv
+.Op Fl H
+.Op Fl u Ar user
+.Op Fl w Ar seconds
+.Ar address
+.Nm
+.Cm send
+.Op Fl H
+.Op Fl u Ar user
+.Op Fl w Ar seconds
+.Ar address
+.Nm
+.Cm check
+.Nm
+.Cm bench
+.Sh DESCRIPTION
+.Nm
+connects two processes that need not trust each other.
+.Bl -tag -width Ds
+.It Cm recv
+Wait for one sender and write its data to standard output.
+.It Cm send
+Send standard input to a waiting receiver.
+Succeeds only once the receiver has written everything.
+.It Cm check
+Test that this system enforces the protections
+.Nm
+relies on.
+.It Cm bench
+Compare the speed with UNIX sockets and pipes.
+.El
+.Pp
+An
+.Ar address
+containing a slash is the path of a socket.
+Any other address is a name, and stands for
+.Pa $XDG_RUNTIME_DIR/address.sshm .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl u , Fl Fl user Ar user
+Accept a peer that runs as
+.Ar user ,
+given as a name or number, instead of your own user.
+Repeat the option to accept several.
+.It Fl w , Fl Fl wait Ar seconds
+How long to wait for the peer to appear.
+.Cm recv
+waits forever by default, and
+.Cm send
+does not wait.
+.It Fl H , Fl Fl hardened
+Keep the data out of swap and crash dumps, and stop other programs of the same
+user from reading this process.
+Each side chooses for itself.
+Fails if the locked memory limit
+.Pq Ic ulimit -l
+is too low.
+.It Fl h , Fl Fl help
+Show a summary.
+.It Fl V , Fl Fl version
+Show the version.
+.El
+.Sh ENVIRONMENT
+.Bl -tag -width XDG_RUNTIME_DIR
+.It Ev XDG_RUNTIME_DIR
+Directory for addresses that are names.
+.El
+.Sh EXIT STATUS
+.Bl -tag -width Ds
+.It 0
+Success.
+.It 1
+The transfer failed, was incomplete, or a check failed.
+.It 2
+Incorrect usage.
+.El
+.Sh EXAMPLES
+Copy a directory between two terminals:
+.Bd -literal -offset indent
+sshm recv backup | tar x
+tar c photos | sshm send backup
+.Ed
+.Pp
+Receive a file from the user alice, as the user bob:
+.Bd -literal -offset indent
+sshm recv -u alice /tmp/inbox > file      # run by bob
+sshm send -u bob /tmp/inbox < file        # run by alice
+.Ed
+.Sh SEE ALSO
+.Xr pipe 7 ,
+.Xr unix 7

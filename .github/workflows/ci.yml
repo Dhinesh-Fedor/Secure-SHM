@@ -8,25 +8,64 @@ permissions:
   contents: read
 
 jobs:
-  build-test:
-    runs-on: ubuntu-latest
-    container:
-      image: fedora:43
+  test:
+    name: ${{ matrix.os }}, ${{ matrix.cc }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        cc: [gcc, clang]
     steps:
-      - name: Install dependencies (Fedora)
-        run: |
-          dnf -y update
-          dnf -y install \
-            git \
-            gcc \
-            make \
-            pkgconf-pkg-config \
-            libsodium-devel
-
       - uses: actions/checkout@v4
+      - run: make -j4 CC=${{ matrix.cc }} CFLAGS="-O2 -g -Werror"
+      - run: make check CC=${{ matrix.cc }} CFLAGS="-O2 -g -Werror"
+      - name: Test with another user
+        run: sudo build/tests/test_endpoint
 
-      - name: Build
-        run: make clean && make
+  sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -j4 check-sanitize
 
-      - name: Test
-        run: make test
+  valgrind:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y valgrind libc6-dbg
+      - run: make check-valgrind
+
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: make fuzz FUZZ_SECONDS=120
+
+  alpine:
+    runs-on: ubuntu-24.04
+    container: alpine:latest
+    timeout-minutes: 15
+    steps:
+      - run: apk add build-base
+      - uses: actions/checkout@v4
+      - run: make -j4 check
+
+  install:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo make install && sudo ldconfig
+      - name: Build and run a program against the installed library
+        run: |
+          cc -o client examples/client.c $(pkg-config --cflags --libs sshm)
+          cc -o server examples/server.c $(pkg-config --cflags --libs sshm)
+          ./server /tmp/demo & sleep 1
+          test "$(./client /tmp/demo works)" = WORKS
+          sshm check
+      - run: sudo make uninstall && ! command -v sshm
